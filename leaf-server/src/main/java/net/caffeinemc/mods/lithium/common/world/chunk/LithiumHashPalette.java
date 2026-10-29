@@ -96,17 +96,19 @@ public final class LithiumHashPalette<T> extends HashMapPalette<T> implements Pa
     }
 
     private int computeEntry(T obj, PaletteResize<T> paletteResize) {
-        int id = this.addEntry(obj);
-
-        if (id >= 1 << this.indexBits) {
+        // Leaf start - Fix anti-xray palette race
+        // When full, resize without inserting into this palette first. Inserting the overflow entry
+        // rehashes the table, and a concurrent reader (async anti-xray) can then miss existing entries.
+        // The overflow entry isn't needed here anyway: the new palette is rebuilt from the block storage.
+        if (this.size >= 1 << this.indexBits) {
             if (paletteResize == null) {
                 throw new IllegalStateException("Cannot grow");
-            } else {
-                id = paletteResize.onResize(this.indexBits + 1, obj);
             }
+            return paletteResize.onResize(this.indexBits + 1, obj);
         }
 
-        return id;
+        return this.addEntry(obj);
+        // Leaf end - Fix anti-xray palette race
     }
 
     private int addEntry(T obj) {
