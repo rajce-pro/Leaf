@@ -1,0 +1,92 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: realGAGMAN <h.r.g@seznam.cz>
+Date: Fri, 30 Oct 2026 15:09:42 +0100
+Subject: [PATCH] Fix anti-xray missing preset values
+
+
+diff --git a/src/main/java/io/papermc/paper/antixray/ChunkPacketBlockControllerAntiXray.java b/src/main/java/io/papermc/paper/antixray/ChunkPacketBlockControllerAntiXray.java
+index b63ae1958bad9e373d94321444b1c47cc452196b..ba1ce747e49e69c453bc975114fb36ad2293b711 100644
+--- a/src/main/java/io/papermc/paper/antixray/ChunkPacketBlockControllerAntiXray.java
++++ b/src/main/java/io/papermc/paper/antixray/ChunkPacketBlockControllerAntiXray.java
+@@ -226,6 +226,22 @@ public final class ChunkPacketBlockControllerAntiXray extends ChunkPacketBlockCo
+     private static final ThreadLocal<boolean[][]> NEXT = ThreadLocal.withInitial(() -> new boolean[16][16]);
+     private static final ThreadLocal<boolean[][]> NEXT_NEXT = ThreadLocal.withInitial(() -> new boolean[16][16]);
+ 
++    // Leaf start - Fix anti-xray missing preset values
++    private static int leaf$findPaletteId(net.minecraft.world.level.chunk.Palette<BlockState> palette, BlockState state) {
++        try {
++            final int size = palette.getSize();
++            for (int i = 0; i < size; i++) {
++                if (palette.valueFor(i) == state) {
++                    return i;
++                }
++            }
++        } catch (RuntimeException ignored) {
++            // Palette changed concurrently, treat as missing
++        }
++        return -1;
++    }
++    // Leaf end - Fix anti-xray missing preset values
++
+     public void obfuscate(ChunkPacketInfoAntiXray chunkPacketInfoAntiXray) {
+         int[] presetBlockStateBits = this.presetBlockStateBits.get();
+         boolean[] solid = SOLID.get();
+@@ -307,11 +323,36 @@ public final class ChunkPacketBlockControllerAntiXray extends ChunkPacketBlockCo
+                     BlockState[] presetBlockStatesFull = chunkPacketInfoAntiXray.getPresetValues(chunkSectionIndex) == presetBlockStates ? this.presetBlockStatesFull : chunkPacketInfoAntiXray.getPresetValues(chunkSectionIndex);
+                     presetBlockStateBitsTemp = presetBlockStateBits;
+ 
++                    // Leaf start - Fix anti-xray missing preset values
++                    // Look up preset IDs read-only. idFor would add a missing value to the live palette from this
++                    // worker thread (racing the main thread) or throw if it's full, which leaves the packet never sent.
++                    // If a preset is missing, substitute one that is present, so ores stay hidden.
++                    // Only if none are present, send this section unobfuscated.
++                    final net.minecraft.world.level.chunk.Palette<BlockState> sectionPalette = chunkPacketInfoAntiXray.getPalette(chunkSectionIndex);
++                    int fallbackId = -1;
++                    boolean anyMissing = false;
+                     for (int i = 0; i < presetBlockStateBitsTemp.length; i++) {
+-                        // This is thread safe because we only request IDs that are guaranteed to be in the palette and are visible
+-                        // For more details see the comments in the readPalette method
+-                        presetBlockStateBitsTemp[i] = chunkPacketInfoAntiXray.getPalette(chunkSectionIndex).idFor(presetBlockStatesFull[i], PaletteResize.noResizeExpected());
++                        final int id = leaf$findPaletteId(sectionPalette, presetBlockStatesFull[i]);
++                        presetBlockStateBitsTemp[i] = id;
++                        if (id == -1) {
++                            anyMissing = true;
++                        } else if (fallbackId == -1) {
++                            fallbackId = id;
++                        }
++                    }
++                    if (anyMissing && fallbackId != -1) {
++                        for (int i = 0; i < presetBlockStateBitsTemp.length; i++) {
++                            if (presetBlockStateBitsTemp[i] == -1) {
++                                presetBlockStateBitsTemp[i] = fallbackId;
++                            }
++                        }
++                    }
++                    if (fallbackId == -1) {
++                        // Mark as not obfuscated, so the section above re-initializes its state
++                        chunkPacketInfoAntiXray.setPresetValues(chunkSectionIndex, null);
++                        continue;
+                     }
++                    // Leaf end - Fix anti-xray missing preset values
+                 }
+ 
+                 bitStorageWriter.setIndex(chunkPacketInfoAntiXray.getIndex(chunkSectionIndex));
+diff --git a/src/main/java/io/papermc/paper/antixray/ChunkPacketInfoAntiXray.java b/src/main/java/io/papermc/paper/antixray/ChunkPacketInfoAntiXray.java
+index 7d8dff55bfe6779244fcddda284d1faadf2fd261..b9db3d8a45c5b64a02068a43f7dac486de538edc 100644
+--- a/src/main/java/io/papermc/paper/antixray/ChunkPacketInfoAntiXray.java
++++ b/src/main/java/io/papermc/paper/antixray/ChunkPacketInfoAntiXray.java
+@@ -24,6 +24,13 @@ public final class ChunkPacketInfoAntiXray extends ChunkPacketInfo<BlockState> i
+ 
+     @Override
+     public void run() {
+-        chunkPacketBlockControllerAntiXray.obfuscate(this);
++        // Leaf start - Fix anti-xray missing preset values - always send the packet, even if obfuscation fails
++        try {
++            chunkPacketBlockControllerAntiXray.obfuscate(this);
++        } catch (Throwable t) {
++            org.slf4j.LoggerFactory.getLogger(ChunkPacketInfoAntiXray.class).error("Failed to obfuscate chunk {}, sending it unobfuscated", this.getChunk().getPos(), t);
++            this.getChunkPacket().setReady(true);
++        }
++        // Leaf end - Fix anti-xray missing preset values
+     }
+ }
